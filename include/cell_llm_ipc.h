@@ -6,11 +6,12 @@
 #define CELL_LLM_NUM_SPES 6
 #define CELL_LLM_MAGIC    0x434C4C4Du /* "CLLM" */
 
-#define CELL_CMD_SHUTDOWN   0u
-#define CELL_CMD_MATVEC     1u
-#define CELL_CMD_SWIGLU     2u
-#define CELL_CMD_ATTN       3u
-#define CELL_CMD_LM_ARGMAX  4u
+#define CELL_CMD_SHUTDOWN       0u
+#define CELL_CMD_MATVEC         1u
+#define CELL_CMD_SWIGLU         2u
+#define CELL_CMD_ATTN           3u
+#define CELL_CMD_LM_ARGMAX      4u
+#define CELL_CMD_GATE_UP_SWIGLU 5u
 
 /*
  * 128-byte aligned job descriptor read by all 6 SPEs on each MMIO mailbox doorbell.

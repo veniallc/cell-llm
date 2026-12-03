@@ -30,8 +30,12 @@
 #include <cbea_map.h>
 #include <pthread.h>
 #endif
+#ifdef __ALTIVEC__
+#include <altivec.h>
+#endif
 
-#define MAX_SEQ 256
+#define MAX_SEQ   512
+#define KV_STEP_B 80u /* 64 uint8 (q+128) + 1 float scale + 12B pad */
 
 /* Endian helpers: .cbin and .ctok are native BIG-ENDIAN (zero swap on PS3 ppc64) */
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
@@ -328,6 +332,14 @@ static inline void ppc_eieio(void) {
 #endif
 }
 
+static inline void ppc_lwsync(void) {
+#if defined(__powerpc__) || defined(__powerpc64__)
+    __asm__ volatile("lwsync" ::: "memory");
+#else
+    __sync_synchronize();
+#endif
+}
+
 static void spe_pool_init(spe_pool_t *pool, const char *spu_elf_path) {
     memset(pool, 0, sizeof(*pool));
     pool->prog = spe_image_open(spu_elf_path);
@@ -381,7 +393,7 @@ static void spe_pool_init(spe_pool_t *pool, const char *spu_elf_path) {
 }
 
 static void spe_pool_dispatch(spe_pool_t *pool) {
-    __sync_synchronize();
+    ppc_lwsync();
     unsigned int msg = pool->seq;
     if (pool->mmio_ok) {
         for (int i = 0; i < CELL_LLM_NUM_SPES; i++) {
@@ -410,6 +422,8 @@ static void spe_pool_matvec(spe_pool_t *pool, const uint8_t *w, const float *x,
     uint32_t tile_bytes = (uint32_t)(K / 32) * 80u;
     uint32_t tiles_per_spe = (uint32_t)(M / 4) / CELL_LLM_NUM_SPES;
     uint32_t batch_tiles = 16384u / tile_bytes;
+    /* Keep MFC DMA transfers 128-byte Cell cache-line aligned (4*1440 = 5760 = 45*128B) */
+    if ((tile_bytes & 127u) != 0u && batch_tiles >= 4u) batch_tiles &= ~3u;
     if (batch_tiles > 256u) batch_tiles = 256u;
     if (batch_tiles > tiles_per_spe) batch_tiles = tiles_per_spe;
 
@@ -429,20 +443,35 @@ static void spe_pool_matvec(spe_pool_t *pool, const uint8_t *w, const float *x,
     spe_pool_dispatch(pool);
 }
 
-static void spe_pool_swiglu(spe_pool_t *pool, const float *gate, const float *up, float *hb, int H) {
+static void spe_pool_gate_up_swiglu(spe_pool_t *pool, const uint8_t *w_gate_up, const float *x,
+                                    float *hb, int H, int K) {
+    uint32_t tile_bytes = (uint32_t)(K / 32) * 80u;
+    uint32_t tiles_per_spe = (uint32_t)(H / 4) / CELL_LLM_NUM_SPES;
+    uint32_t batch_tiles = 16384u / tile_bytes;
+    /* Keep MFC DMA transfers 128-byte Cell cache-line aligned (4*1440 = 5760 = 45*128B) */
+    if ((tile_bytes & 127u) != 0u && batch_tiles >= 4u) batch_tiles &= ~3u;
+    if (batch_tiles > 256u) batch_tiles = 256u;
+    if (batch_tiles > tiles_per_spe) batch_tiles = tiles_per_spe;
+    uint64_t up_byte_off = (uint64_t)(H / 4) * (uint64_t)tile_bytes;
+
     pool->seq++;
-    pool->job->ea_w      = (uint64_t)(uintptr_t)gate;
-    pool->job->ea_x      = (uint64_t)(uintptr_t)up;
+    pool->job->ea_w      = (uint64_t)(uintptr_t)w_gate_up;
+    pool->job->ea_x      = (uint64_t)(uintptr_t)x;
+    pool->job->ea_xsum8  = up_byte_off;
     pool->job->ea_y      = (uint64_t)(uintptr_t)hb;
-    pool->job->cmd       = CELL_CMD_SWIGLU;
+    pool->job->ea_stats  = (uint64_t)(uintptr_t)pool->stats;
+    pool->job->cmd       = CELL_CMD_GATE_UP_SWIGLU;
     pool->job->seq       = pool->seq;
     pool->job->M         = (uint32_t)H;
+    pool->job->K         = (uint32_t)K;
+    pool->job->p0        = tiles_per_spe;
+    pool->job->p1        = batch_tiles;
     pool->job->spe_count = CELL_LLM_NUM_SPES;
     spe_pool_dispatch(pool);
 }
 
-static void spe_pool_attn(spe_pool_t *pool, const float *q, const float *k_layer,
-                          const float *v_layer, float *att_out,
+static void spe_pool_attn(spe_pool_t *pool, const float *q, const uint8_t *k_layer,
+                          const uint8_t *v_layer, float *att_out,
                           int n_heads, int n_kv_heads, int head_dim, int pos, int max_seq) {
     pool->seq++;
     pool->job->ea_w      = (uint64_t)(uintptr_t)q;
@@ -465,6 +494,8 @@ static uint32_t spe_pool_lm_argmax(spe_pool_t *pool, const uint8_t *w, const flo
     uint32_t tile_bytes = (uint32_t)(K / 32) * 80u;
     uint32_t tiles_per_spe = (uint32_t)(M / 4) / CELL_LLM_NUM_SPES;
     uint32_t batch_tiles = 16384u / tile_bytes;
+    /* Keep MFC DMA transfers 128-byte Cell cache-line aligned (4*1440 = 5760 = 45*128B) */
+    if ((tile_bytes & 127u) != 0u && batch_tiles >= 4u) batch_tiles &= ~3u;
     if (batch_tiles > 256u) batch_tiles = 256u;
     if (batch_tiles > tiles_per_spe) batch_tiles = tiles_per_spe;
 
@@ -597,10 +628,89 @@ static void dequant_embed_row(const model_t *m, uint32_t token_id, float *out) {
 }
 
 static void rmsnorm(float *out, const float *x, const float *w, int n, float eps) {
+#ifdef __ALTIVEC__
+    vector float acc0 = {0.0f, 0.0f, 0.0f, 0.0f};
+    vector float acc1 = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < n; i += 8) {
+        vector float v0 = vec_ld(0, x + i);
+        vector float v1 = vec_ld(16, x + i);
+        acc0 = vec_madd(v0, v0, acc0);
+        acc1 = vec_madd(v1, v1, acc1);
+    }
+    vector float acc = vec_add(acc0, acc1);
+    float tmp[4] __attribute__((aligned(16)));
+    vec_st(acc, 0, tmp);
+    float ss = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+    float inv = 1.0f / sqrtf(ss / (float)n + eps);
+    float inv_arr[4] __attribute__((aligned(16))) = {inv, inv, inv, inv};
+    vector float vinv = vec_ld(0, inv_arr);
+    vector float vzero = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < n; i += 8) {
+        vector float x0 = vec_ld(0, x + i);
+        vector float x1 = vec_ld(16, x + i);
+        vector float w0 = vec_ld(0, w + i);
+        vector float w1 = vec_ld(16, w + i);
+        vec_st(vec_madd(vec_madd(x0, vinv, vzero), w0, vzero), 0, out + i);
+        vec_st(vec_madd(vec_madd(x1, vinv, vzero), w1, vzero), 16, out + i);
+    }
+#else
     float ss = 0.0f;
     for (int i = 0; i < n; i++) ss += x[i] * x[i];
     float inv = 1.0f / sqrtf(ss / (float)n + eps);
     for (int i = 0; i < n; i++) out[i] = x[i] * inv * w[i];
+#endif
+}
+
+/* Fused residual add (x += r) + rmsnorm(out, x, w) in a single AltiVec pass */
+static void add_rmsnorm(float *out, float *x, const float *r, const float *w, int n, float eps) {
+#ifdef __ALTIVEC__
+    vector float acc0 = {0.0f, 0.0f, 0.0f, 0.0f};
+    vector float acc1 = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < n; i += 8) {
+        vector float x0 = vec_add(vec_ld(0, x + i), vec_ld(0, r + i));
+        vector float x1 = vec_add(vec_ld(16, x + i), vec_ld(16, r + i));
+        vec_st(x0, 0, x + i);
+        vec_st(x1, 16, x + i);
+        acc0 = vec_madd(x0, x0, acc0);
+        acc1 = vec_madd(x1, x1, acc1);
+    }
+    vector float acc = vec_add(acc0, acc1);
+    float tmp[4] __attribute__((aligned(16)));
+    vec_st(acc, 0, tmp);
+    float ss = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+    float inv = 1.0f / sqrtf(ss / (float)n + eps);
+    float inv_arr[4] __attribute__((aligned(16))) = {inv, inv, inv, inv};
+    vector float vinv = vec_ld(0, inv_arr);
+    vector float vzero = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < n; i += 8) {
+        vector float x0 = vec_ld(0, x + i);
+        vector float x1 = vec_ld(16, x + i);
+        vector float w0 = vec_ld(0, w + i);
+        vector float w1 = vec_ld(16, w + i);
+        vec_st(vec_madd(vec_madd(x0, vinv, vzero), w0, vzero), 0, out + i);
+        vec_st(vec_madd(vec_madd(x1, vinv, vzero), w1, vzero), 16, out + i);
+    }
+#else
+    float ss = 0.0f;
+    for (int i = 0; i < n; i++) {
+        float v = x[i] + r[i];
+        x[i] = v;
+        ss += v * v;
+    }
+    float inv = 1.0f / sqrtf(ss / (float)n + eps);
+    for (int i = 0; i < n; i++) out[i] = x[i] * inv * w[i];
+#endif
+}
+
+static void vec_add_inplace(float *x, const float *r, int n) {
+#ifdef __ALTIVEC__
+    for (int i = 0; i < n; i += 8) {
+        vec_st(vec_add(vec_ld(0, x + i), vec_ld(0, r + i)), 0, x + i);
+        vec_st(vec_add(vec_ld(16, x + i), vec_ld(16, r + i)), 16, x + i);
+    }
+#else
+    for (int i = 0; i < n; i++) x[i] += r[i];
+#endif
 }
 
 /* Fast branchless expf (max rel err ~2e-7 on [-87, 88]) for PPE SwiGLU & softmax */
@@ -617,8 +727,8 @@ static inline float fast_expf(float x) {
     return p * pow2k;
 }
 
-static float g_rope_cos[MAX_SEQ][64];
-static float g_rope_sin[MAX_SEQ][64];
+static float g_rope_cos[MAX_SEQ][64] __attribute__((aligned(16)));
+static float g_rope_sin[MAX_SEQ][64] __attribute__((aligned(16)));
 
 static void init_rope_tables(int head_dim, float theta) {
     int half = head_dim / 2;
@@ -636,6 +746,22 @@ static void apply_rope(float *vec, int n_heads, int head_dim, int pos) {
     int half = head_dim / 2;
     const float *rc = g_rope_cos[pos];
     const float *rs = g_rope_sin[pos];
+#ifdef __ALTIVEC__
+    vector float vzero = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int h = 0; h < n_heads; h++) {
+        float *v = vec + h * head_dim;
+        for (int i = 0; i < half; i += 4) {
+            vector float x0 = vec_ld(0, v + i);
+            vector float x1 = vec_ld(0, v + i + half);
+            vector float c  = vec_ld(0, rc + i);
+            vector float s  = vec_ld(0, rs + i);
+            vector float r0 = vec_nmsub(x1, s, vec_madd(x0, c, vzero));
+            vector float r1 = vec_madd(x0, s, vec_madd(x1, c, vzero));
+            vec_st(r0, 0, v + i);
+            vec_st(r1, 0, v + i + half);
+        }
+    }
+#else
     for (int h = 0; h < n_heads; h++) {
         float *v = vec + h * head_dim;
         for (int i = 0; i < half; i++) {
@@ -646,13 +772,33 @@ static void apply_rope(float *vec, int n_heads, int head_dim, int pos) {
             v[i + half] = x0 * s + x1 * c;
         }
     }
+#endif
+}
+
+static inline void quantize_kv_step(const float *src, uint8_t *dst80, int HD) {
+    float max_abs = 0.0f;
+    for (int i = 0; i < HD; i++) {
+        float a = src[i];
+        if (a < 0.0f) a = -a;
+        if (a > max_abs) max_abs = a;
+    }
+    float sc = max_abs * (1.0f / 127.0f);
+    float inv = (max_abs > 1e-30f) ? (127.0f / max_abs) : 0.0f;
+    for (int i = 0; i < HD; i++) {
+        float v = src[i] * inv + 128.5f;
+        int q = (int)v;
+        if (q < 1) q = 1;
+        if (q > 255) q = 255;
+        dst80[i] = (uint8_t)q;
+    }
+    memcpy(dst80 + 64, &sc, 4);
 }
 
 /* ==================== Runtime State ==================== */
 typedef struct {
     float *x, *xb, *xb2, *xsum8;
     float *qkv, *att_out, *gate_up, *hb, *logits;
-    float *k_cache, *v_cache; /* [n_layers * MAX_SEQ * kv_dim] */
+    uint8_t *k_cache, *v_cache; /* [n_layers * n_kv * MAX_SEQ * KV_STEP_B] Q8 KV cache */
     float *att_scores;        /* [MAX_SEQ] */
     uint8_t *seen_bits;       /* [vocab_size / 8] for in-SPE repetition penalty */
     int use_spe;
@@ -677,8 +823,8 @@ static void state_init(state_t *s, const model_t *m, int use_spe, const char *sp
     s->gate_up    = (float *)alloc_aligned128((size_t)(2 * H) * 4);
     s->hb         = (float *)alloc_aligned128((size_t)H * 4);
     s->logits     = (float *)alloc_aligned128((size_t)m->vocab_size * 4);
-    s->k_cache    = (float *)alloc_aligned128((size_t)m->n_layers * MAX_SEQ * KV * 4);
-    s->v_cache    = (float *)alloc_aligned128((size_t)m->n_layers * MAX_SEQ * KV * 4);
+    s->k_cache    = (uint8_t *)alloc_aligned128((size_t)m->n_layers * m->n_kv_heads * MAX_SEQ * KV_STEP_B);
+    s->v_cache    = (uint8_t *)alloc_aligned128((size_t)m->n_layers * m->n_kv_heads * MAX_SEQ * KV_STEP_B);
     s->att_scores = (float *)alloc_aligned128((size_t)MAX_SEQ * 4);
     s->seen_bits  = (uint8_t *)alloc_aligned128((size_t)(m->vocab_size / 8 + 64));
     s->use_spe    = use_spe;
@@ -716,7 +862,12 @@ static uint32_t forward_token(const model_t *m, state_t *s, uint32_t token_id, i
         const uint8_t *lbase = m->base + m->off_layers + (size_t)l * m->layer_stride;
 
         ts = pr ? now_sec() : 0.0;
-        rmsnorm(s->xb, s->x, m->attn_norm + l * D, D, m->rms_eps);
+        if (l == 0) {
+            rmsnorm(s->xb, s->x, m->attn_norm, D, m->rms_eps);
+        } else {
+            /* Fused previous layer W_down residual add + current layer attn RMSNorm! */
+            add_rmsnorm(s->xb, s->x, s->xb2, m->attn_norm + l * D, D, m->rms_eps);
+        }
         if (pr) s->t_norm += now_sec() - ts;
 
         ts = pr ? now_sec() : 0.0;
@@ -732,15 +883,15 @@ static uint32_t forward_token(const model_t *m, state_t *s, uint32_t token_id, i
         apply_rope(k, NKV, HD, pos);
         if (pr) s->t_rope += now_sec() - ts;
 
-        /* Head-major contiguous KV cache: [layer][kvh][pos][HD] for flat SPE MFC DMA */
-        float *k_layer = s->k_cache + (size_t)l * NKV * MAX_SEQ * HD;
-        float *v_layer = s->v_cache + (size_t)l * NKV * MAX_SEQ * HD;
+        /* Head-major contiguous Q8 KV cache: [layer][kvh][pos][80B] (3.2x less DMA, MAX_SEQ=512!) */
+        uint8_t *k_layer = s->k_cache + (size_t)l * NKV * MAX_SEQ * KV_STEP_B;
+        uint8_t *v_layer = s->v_cache + (size_t)l * NKV * MAX_SEQ * KV_STEP_B;
         for (int kvh = 0; kvh < NKV; kvh++) {
-            memcpy(k_layer + ((size_t)kvh * MAX_SEQ + pos) * HD, k + kvh * HD, (size_t)HD * 4);
-            memcpy(v_layer + ((size_t)kvh * MAX_SEQ + pos) * HD, v + kvh * HD, (size_t)HD * 4);
+            quantize_kv_step(k + kvh * HD, k_layer + ((size_t)kvh * MAX_SEQ + pos) * KV_STEP_B, HD);
+            quantize_kv_step(v + kvh * HD, v_layer + ((size_t)kvh * MAX_SEQ + pos) * KV_STEP_B, HD);
         }
 
-        /* Multi-head GQA FlashAttention (6x SPE or PPE fallback) */
+        /* Multi-head GQA FlashAttention (6x SPE Q8 or PPE fallback) */
         ts = pr ? now_sec() : 0.0;
 #ifdef USE_CELL_SPE
         if (s->use_spe) {
@@ -751,14 +902,15 @@ static uint32_t forward_token(const model_t *m, state_t *s, uint32_t token_id, i
             for (int h = 0; h < NH; h++) {
                 const float *qh = q + h * HD;
                 int kvh = h / kv_mul;
-                const float *kh_base = k_layer + (size_t)kvh * MAX_SEQ * HD;
-                const float *vh_base = v_layer + (size_t)kvh * MAX_SEQ * HD;
+                const uint8_t *kh_base = k_layer + (size_t)kvh * MAX_SEQ * KV_STEP_B;
+                const uint8_t *vh_base = v_layer + (size_t)kvh * MAX_SEQ * KV_STEP_B;
                 float max_sc = -1e30f;
                 for (int t = 0; t <= pos; t++) {
-                    const float *kh = kh_base + (size_t)t * HD;
+                    const uint8_t *kh = kh_base + (size_t)t * KV_STEP_B;
+                    float ks; memcpy(&ks, kh + 64, 4);
                     float dot = 0.0f;
-                    for (int i = 0; i < HD; i++) dot += qh[i] * kh[i];
-                    float sc = dot * inv_sqrt_hd;
+                    for (int i = 0; i < HD; i++) dot += qh[i] * (float)((int)kh[i] - 128);
+                    float sc = dot * ks * inv_sqrt_hd;
                     s->att_scores[t] = sc;
                     if (sc > max_sc) max_sc = sc;
                 }
@@ -772,9 +924,10 @@ static uint32_t forward_token(const model_t *m, state_t *s, uint32_t token_id, i
                 float *oh = s->att_out + h * HD;
                 memset(oh, 0, (size_t)HD * 4);
                 for (int t = 0; t <= pos; t++) {
-                    float w = s->att_scores[t] * inv_e;
-                    const float *vh = vh_base + (size_t)t * HD;
-                    for (int i = 0; i < HD; i++) oh[i] += w * vh[i];
+                    const uint8_t *vh = vh_base + (size_t)t * KV_STEP_B;
+                    float vs; memcpy(&vs, vh + 64, 4);
+                    float w = s->att_scores[t] * inv_e * vs;
+                    for (int i = 0; i < HD; i++) oh[i] += w * (float)((int)vh[i] - 128);
                 }
             }
         }
@@ -783,42 +936,42 @@ static uint32_t forward_token(const model_t *m, state_t *s, uint32_t token_id, i
         ts = pr ? now_sec() : 0.0;
         dispatch_matvec(s, lbase + m->l_off_o, s->att_out, s->xb2, D, D);
         if (pr) s->t_matvec_layers += now_sec() - ts;
-        for (int i = 0; i < D; i++) s->x[i] += s->xb2[i];
 
-        /* SwiGLU FFN */
+        /* Fused residual add + FFN RMSNorm in one AltiVec pass */
         ts = pr ? now_sec() : 0.0;
-        rmsnorm(s->xb, s->x, m->ffn_norm + l * D, D, m->rms_eps);
+        add_rmsnorm(s->xb, s->x, s->xb2, m->ffn_norm + l * D, D, m->rms_eps);
         if (pr) s->t_norm += now_sec() - ts;
 
+        /* Fused Gate+Up MatVec + In-Register SIMD SwiGLU (1 SPE dispatch instead of 2!) */
         ts = pr ? now_sec() : 0.0;
-        dispatch_matvec(s, lbase + m->l_off_gate_up, s->xb, s->gate_up, 2 * H, D);
-        if (pr) s->t_matvec_layers += now_sec() - ts;
-
-        ts = pr ? now_sec() : 0.0;
-        const float *gate = s->gate_up;
-        const float *up   = s->gate_up + H;
 #ifdef USE_CELL_SPE
         if (s->use_spe) {
-            spe_pool_swiglu(&s->spe, gate, up, s->hb, H);
+            spe_pool_gate_up_swiglu(&s->spe, lbase + m->l_off_gate_up, s->xb, s->hb, H, D);
+            if (pr) s->t_matvec_layers += now_sec() - ts;
         } else
 #endif
         {
+            dispatch_matvec(s, lbase + m->l_off_gate_up, s->xb, s->gate_up, 2 * H, D);
+            if (pr) s->t_matvec_layers += now_sec() - ts;
+            ts = pr ? now_sec() : 0.0;
+            const float *gate = s->gate_up;
+            const float *up   = s->gate_up + H;
             for (int i = 0; i < H; i++) {
                 float g = gate[i];
                 s->hb[i] = (g / (1.0f + fast_expf(-g))) * up[i];
             }
+            if (pr) s->t_swiglu += now_sec() - ts;
         }
-        if (pr) s->t_swiglu += now_sec() - ts;
 
         ts = pr ? now_sec() : 0.0;
         dispatch_matvec(s, lbase + m->l_off_down, s->hb, s->xb2, D, H);
         if (pr) s->t_matvec_layers += now_sec() - ts;
-        for (int i = 0; i < D; i++) s->x[i] += s->xb2[i];
     }
 
     if (compute_logits) {
         ts = pr ? now_sec() : 0.0;
-        rmsnorm(s->xb, s->x, m->final_norm, D, m->rms_eps);
+        /* Fused final layer W_down residual add + final RMSNorm! */
+        add_rmsnorm(s->xb, s->x, s->xb2, m->final_norm, D, m->rms_eps);
         if (pr) s->t_norm += now_sec() - ts;
 
         ts = pr ? now_sec() : 0.0;
@@ -844,6 +997,8 @@ static uint32_t forward_token(const model_t *m, state_t *s, uint32_t token_id, i
         }
         if (pr) s->t_matvec_lm += now_sec() - ts;
         return best_tok;
+    } else {
+        vec_add_inplace(s->x, s->xb2, D);
     }
     return 0;
 }
@@ -1182,6 +1337,8 @@ int main(int argc, char **argv) {
     int serve_port = 0;
     int show_hud = 0;
     int chat_tui = 0;
+    int show_prof = 0;
+    int bench_runs = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
@@ -1190,9 +1347,11 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) max_tokens = atoi(argv[++i]);
         else if (strcmp(argv[i], "--serve") == 0 && i + 1 < argc) serve_port = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) bench_runs = atoi(argv[++i]);
         else if (strcmp(argv[i], "--llama-tps") == 0 && i + 1 < argc) g_llama_tps = atof(argv[++i]);
         else if (strcmp(argv[i], "--chat") == 0) chat_tui = 1;
         else if (strcmp(argv[i], "--hud") == 0) show_hud = 1;
+        else if (strcmp(argv[i], "--profile") == 0) show_prof = 1;
         else if (strcmp(argv[i], "--no-rep") == 0) use_rep = 0;
         else if (strcmp(argv[i], "--ppe-only") == 0) use_spe = 0;
         else if (strcmp(argv[i], "--spe") == 0) use_spe = 1;
@@ -1216,7 +1375,7 @@ int main(int argc, char **argv) {
     st.use_rep = use_rep;
     double t_load = now_sec() - t_load0;
 
-    fprintf(stderr, "\033[1;36m=== CELL-LLM v5 (SmolLM2-135M · CELL-Q4_32 · %.2f MiB · %s) ===\033[0m\n",
+    fprintf(stderr, "\033[1;36m=== CELL-LLM v6 (SmolLM2-135M · Q4xQ11 SPU mpya · %.2f MiB · %s) ===\033[0m\n",
             (double)m.total_size / (1024.0 * 1024.0),
             st.use_spe ? "6x CELL SPE ACCELERATED" : "PPE -O3 BASELINE");
 #ifdef USE_CELL_SPE
@@ -1244,6 +1403,47 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (bench_runs > 0) {
+        uint32_t ids[MAX_SEQ];
+        int n_ids = build_chat_ids(&tok, prompt, ids);
+        double best_tps = 0.0, sum_tps = 0.0;
+        for (int r = 0; r <= bench_runs; r++) {
+            memset(st.seen_bits, 0, (size_t)(m.vocab_size / 8 + 16));
+            double pf0 = now_sec();
+            uint32_t next = 0;
+            for (int i = 0; i < n_ids; i++) next = forward_token(&m, &st, ids[i], i, (i == n_ids - 1));
+            double pf_dt = now_sec() - pf0;
+            int pos = n_ids, gen = 0;
+            double g0 = now_sec();
+            while (gen < max_tokens && pos < MAX_SEQ) {
+                if (next == tok.im_end || next == tok.eos_id) break;
+                st.seen_bits[next >> 3] |= (uint8_t)(1u << (next & 7u));
+                gen++;
+                if (gen >= max_tokens || pos + 1 >= MAX_SEQ) break;
+                next = forward_token(&m, &st, next, pos, 1);
+                pos++;
+            }
+            double g_dt = now_sec() - g0;
+            double tps = g_dt > 0.0 ? (double)gen / g_dt : 0.0;
+            if (r == 0) {
+                fprintf(stderr, "[warmup] prefill %.1f tok/s · decode %.2f tok/s (%d tok in %.3fs)\n",
+                        (double)n_ids / pf_dt, tps, gen, g_dt);
+            } else {
+                fprintf(stderr, "[run %d/%d] prefill %.1f tok/s · decode \033[1;32m%.2f tok/s\033[0m (%.2f ms/tok · %.2f GB/s XDR · %d tok)\n",
+                        r, bench_runs, (double)n_ids / pf_dt, tps, 1000.0 / tps,
+                        tps * ((double)m.total_size / (1024.0 * 1024.0)) / 1024.0, gen);
+                sum_tps += tps;
+                if (tps > best_tps) best_tps = tps;
+            }
+        }
+        fprintf(stderr, "\033[1;36m[CELL-LLM v6 BENCH SUMMARY]\033[0m  mean: \033[1;32m%.2f tok/s\033[0m  ·  peak: \033[1;33m%.2f tok/s\033[0m (%.2f ms/tok)\n",
+                sum_tps / bench_runs, best_tps, 1000.0 / best_tps);
+#ifdef USE_CELL_SPE
+        spe_pool_shutdown(&st.spe);
+#endif
+        return 0;
+    }
+
     fprintf(stderr, "prompt: \"%s\"\n\n", prompt);
     memset(st.seen_bits, 0, (size_t)(m.vocab_size / 8 + 16));
     uint32_t ids[MAX_SEQ];
@@ -1262,7 +1462,7 @@ int main(int argc, char **argv) {
     /* Decode */
     int pos = n_ids;
     int gen = 0;
-    st.prof_on = 1;
+    st.prof_on = show_prof;
     double t_gen0 = now_sec();
 
     while (gen < max_tokens && pos < MAX_SEQ) {
@@ -1278,7 +1478,7 @@ int main(int argc, char **argv) {
     double t_gen = now_sec() - t_gen0;
     printf("\n");
     print_hud_line(&st, gen, t_gen, (double)m.total_size / (1024.0 * 1024.0));
-    if (gen > 1) {
+    if (show_prof && gen > 1) {
         double d = (double)(gen - 1);
         fprintf(stderr, "\033[0;90m[breakdown ms/tok: spe_layers=%.2f  spe_lm=%.2f  attn=%.2f  swiglu=%.2f  rope=%.2f  norm=%.2f]\033[0m\n",
                 st.t_matvec_layers * 1e3 / d, st.t_matvec_lm * 1e3 / d,
