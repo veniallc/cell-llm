@@ -1,0 +1,11 @@
+cell-llm
+cell-llm-host
+cell-llm-x86
+convert_cellq4
+spu/*.elf
+weights/
+*.cbin
+*.ctok
+*.gguf
+*.safetensors
+*.o
