@@ -525,6 +525,124 @@ static uint32_t spe_pool_lm_argmax(spe_pool_t *pool, const uint8_t *w, const flo
     return best_i;
 }
 
+static void spe_pool_matvec_batch(spe_pool_t *pool, const uint8_t *w, const float *x_b,
+                                  float *y_b, int M, int K, int B) {
+    uint32_t tile_bytes = (uint32_t)(K / 32) * 80u;
+    uint32_t tiles_per_spe = (uint32_t)(M / 4) / CELL_LLM_NUM_SPES;
+    uint32_t batch_tiles = 16384u / tile_bytes;
+    if ((tile_bytes & 127u) != 0u && batch_tiles >= 4u) batch_tiles &= ~3u;
+    if (batch_tiles > 256u) batch_tiles = 256u;
+    if (batch_tiles > tiles_per_spe) batch_tiles = tiles_per_spe;
+
+    pool->seq++;
+    pool->job->ea_w      = (uint64_t)(uintptr_t)w;
+    pool->job->ea_x      = (uint64_t)(uintptr_t)x_b;
+    pool->job->ea_xsum8  = 0ULL;
+    pool->job->ea_y      = (uint64_t)(uintptr_t)y_b;
+    pool->job->ea_stats  = (uint64_t)(uintptr_t)pool->stats;
+    pool->job->cmd       = CELL_CMD_MATVEC_BATCH;
+    pool->job->seq       = pool->seq;
+    pool->job->M         = (uint32_t)M;
+    pool->job->K         = (uint32_t)K;
+    pool->job->p0        = tiles_per_spe;
+    pool->job->p1        = batch_tiles;
+    pool->job->batch     = (uint32_t)B;
+    pool->job->spe_count = CELL_LLM_NUM_SPES;
+    spe_pool_dispatch(pool);
+}
+
+static void spe_pool_gate_up_swiglu_batch(spe_pool_t *pool, const uint8_t *w_gate_up, const float *x_b,
+                                          float *hb_b, int H, int K, int B) {
+    uint32_t tile_bytes = (uint32_t)(K / 32) * 80u;
+    uint32_t tiles_per_spe = (uint32_t)(H / 4) / CELL_LLM_NUM_SPES;
+    uint32_t batch_tiles = 16384u / tile_bytes;
+    if ((tile_bytes & 127u) != 0u && batch_tiles >= 4u) batch_tiles &= ~3u;
+    if (batch_tiles > 256u) batch_tiles = 256u;
+    if (batch_tiles > tiles_per_spe) batch_tiles = tiles_per_spe;
+    uint64_t up_byte_off = (uint64_t)(H / 4) * (uint64_t)tile_bytes;
+
+    pool->seq++;
+    pool->job->ea_w      = (uint64_t)(uintptr_t)w_gate_up;
+    pool->job->ea_x      = (uint64_t)(uintptr_t)x_b;
+    pool->job->ea_xsum8  = up_byte_off;
+    pool->job->ea_y      = (uint64_t)(uintptr_t)hb_b;
+    pool->job->ea_stats  = (uint64_t)(uintptr_t)pool->stats;
+    pool->job->cmd       = CELL_CMD_GATE_UP_SWIGLU_BATCH;
+    pool->job->seq       = pool->seq;
+    pool->job->M         = (uint32_t)H;
+    pool->job->K         = (uint32_t)K;
+    pool->job->p0        = tiles_per_spe;
+    pool->job->p1        = batch_tiles;
+    pool->job->batch     = (uint32_t)B;
+    pool->job->spe_count = CELL_LLM_NUM_SPES;
+    spe_pool_dispatch(pool);
+}
+
+static void spe_pool_attn_batch(spe_pool_t *pool, const float *q_b, const uint8_t *k_layer,
+                                const uint8_t *v_layer, float *att_b,
+                                int n_heads, int n_kv_heads, int q_stride_floats,
+                                const uint32_t *pos_b, int max_seq, int B, uint32_t kv_stride_slots) {
+    pool->seq++;
+    pool->job->ea_w      = (uint64_t)(uintptr_t)q_b;
+    pool->job->ea_x      = (uint64_t)(uintptr_t)k_layer;
+    pool->job->ea_xsum8  = (uint64_t)(uintptr_t)v_layer;
+    pool->job->ea_y      = (uint64_t)(uintptr_t)att_b;
+    pool->job->cmd       = CELL_CMD_ATTN_BATCH;
+    pool->job->seq       = pool->seq;
+    pool->job->M         = (uint32_t)n_heads;
+    pool->job->K         = pos_b[0];
+    pool->job->p0        = (uint32_t)n_kv_heads;
+    pool->job->p1        = (uint32_t)max_seq;
+    pool->job->p2        = (uint32_t)q_stride_floats;
+    pool->job->batch     = (uint32_t)B;
+    pool->job->attn_kv_stride_slots = kv_stride_slots;
+    for (int b = 0; b < B; b++) pool->job->pos_b[b] = pos_b[b];
+    pool->job->spe_count = CELL_LLM_NUM_SPES;
+    spe_pool_dispatch(pool);
+}
+
+static void spe_pool_lm_argmax_batch(spe_pool_t *pool, const uint8_t *w, const float *x_b,
+                                     const uint8_t *seen_bits, int use_rep, const uint32_t *draft_toks,
+                                     int M, int K, int B, uint32_t *out_toks) {
+    uint32_t tile_bytes = (uint32_t)(K / 32) * 80u;
+    uint32_t tiles_per_spe = (uint32_t)(M / 4) / CELL_LLM_NUM_SPES;
+    uint32_t batch_tiles = 16384u / tile_bytes;
+    if ((tile_bytes & 127u) != 0u && batch_tiles >= 4u) batch_tiles &= ~3u;
+    if (batch_tiles > 256u) batch_tiles = 256u;
+    if (batch_tiles > tiles_per_spe) batch_tiles = tiles_per_spe;
+
+    pool->seq++;
+    pool->job->ea_w      = (uint64_t)(uintptr_t)w;
+    pool->job->ea_x      = (uint64_t)(uintptr_t)x_b;
+    pool->job->ea_xsum8  = (uint64_t)(uintptr_t)seen_bits;
+    pool->job->ea_stats  = (uint64_t)(uintptr_t)pool->stats;
+    pool->job->cmd       = CELL_CMD_LM_ARGMAX_BATCH;
+    pool->job->seq       = pool->seq;
+    pool->job->M         = (uint32_t)M;
+    pool->job->K         = (uint32_t)K;
+    pool->job->p0        = tiles_per_spe;
+    pool->job->p1        = batch_tiles;
+    pool->job->p2        = use_rep ? 1u : 0u;
+    pool->job->batch     = (uint32_t)B;
+    for (int j = 0; j < (int)CELL_MAX_BATCH; j++) {
+        pool->job->draft_toks[j] = (draft_toks && j + 1 < B) ? draft_toks[j] : 0xFFFFFFFFu;
+    }
+    pool->job->spe_count = CELL_LLM_NUM_SPES;
+    spe_pool_dispatch(pool);
+
+    for (int b = 0; b < B; b++) {
+        uint32_t best_i = pool->stats[0].best_idx_b[b];
+        float best_v    = pool->stats[0].best_val_b[b];
+        for (int i = 1; i < CELL_LLM_NUM_SPES; i++) {
+            if (pool->stats[i].best_val_b[b] > best_v) {
+                best_v = pool->stats[i].best_val_b[b];
+                best_i = pool->stats[i].best_idx_b[b];
+            }
+        }
+        out_toks[b] = best_i;
+    }
+}
+
 static void spe_pool_shutdown(spe_pool_t *pool) {
     if (!pool->active) return;
     pool->seq++;
@@ -776,6 +894,47 @@ static void apply_rope(float *vec, int n_heads, int head_dim, int pos) {
 }
 
 static inline void quantize_kv_step(const float *src, uint8_t *dst80, int HD) {
+#ifdef __ALTIVEC__
+    if (HD == 64) {
+        vector float mx0 = vec_abs(vec_ld(0,  src));
+        vector float mx1 = vec_abs(vec_ld(16, src));
+        vector float mx2 = vec_abs(vec_ld(32, src));
+        vector float mx3 = vec_abs(vec_ld(48, src));
+        for (int i = 16; i < 64; i += 16) {
+            mx0 = vec_max(mx0, vec_abs(vec_ld(0,  src + i)));
+            mx1 = vec_max(mx1, vec_abs(vec_ld(16, src + i)));
+            mx2 = vec_max(mx2, vec_abs(vec_ld(32, src + i)));
+            mx3 = vec_max(mx3, vec_abs(vec_ld(48, src + i)));
+        }
+        vector float mx = vec_max(vec_max(mx0, mx1), vec_max(mx2, mx3));
+        float tmp[4] __attribute__((aligned(16)));
+        vec_st(mx, 0, tmp);
+        float max_abs = tmp[0];
+        if (tmp[1] > max_abs) max_abs = tmp[1];
+        if (tmp[2] > max_abs) max_abs = tmp[2];
+        if (tmp[3] > max_abs) max_abs = tmp[3];
+
+        float sc  = max_abs * (1.0f / 127.0f);
+        float inv = (max_abs > 1e-30f) ? (127.0f / max_abs) : 0.0f;
+        float inv_a[4] __attribute__((aligned(16))) = { inv, inv, inv, inv };
+        vector float vinv  = vec_ld(0, inv_a);
+        vector float vbias = { 128.5f, 128.5f, 128.5f, 128.5f };
+        vector float vlo   = { 1.0f,   1.0f,   1.0f,   1.0f   };
+        vector float vhi   = { 255.0f, 255.0f, 255.0f, 255.0f };
+
+        for (int i = 0; i < 64; i += 16) {
+            vector float f0 = vec_min(vec_max(vec_madd(vec_ld(0,  src + i), vinv, vbias), vlo), vhi);
+            vector float f1 = vec_min(vec_max(vec_madd(vec_ld(16, src + i), vinv, vbias), vlo), vhi);
+            vector float f2 = vec_min(vec_max(vec_madd(vec_ld(32, src + i), vinv, vbias), vlo), vhi);
+            vector float f3 = vec_min(vec_max(vec_madd(vec_ld(48, src + i), vinv, vbias), vlo), vhi);
+            vector unsigned short s0 = vec_pack(vec_ctu(f0, 0), vec_ctu(f1, 0));
+            vector unsigned short s1 = vec_pack(vec_ctu(f2, 0), vec_ctu(f3, 0));
+            vec_st(vec_pack(s0, s1), i, dst80);
+        }
+        memcpy(dst80 + 64, &sc, 4);
+        return;
+    }
+#endif
     float max_abs = 0.0f;
     for (int i = 0; i < HD; i++) {
         float a = src[i];
@@ -798,11 +957,17 @@ static inline void quantize_kv_step(const float *src, uint8_t *dst80, int HD) {
 typedef struct {
     float *x, *xb, *xb2, *xsum8;
     float *qkv, *att_out, *gate_up, *hb, *logits;
+    /* v7 Batched activation buffers (B <= CELL_MAX_BATCH, 128B aligned) */
+    float *x_b, *xb_b, *xb2_b, *qkv_b, *q_b, *att_b, *hb_b;
     uint8_t *k_cache, *v_cache; /* [n_layers * n_kv * MAX_SEQ * KV_STEP_B] Q8 KV cache */
     float *att_scores;        /* [MAX_SEQ] */
     uint8_t *seen_bits;       /* [vocab_size / 8] for in-SPE repetition penalty */
     int use_spe;
     int use_rep;
+    int use_spec;
+    int use_batch_prefill;
+    /* Speculative decoding telemetry */
+    int spec_steps, spec_drafted, spec_accepted, spec_b1_steps;
     /* Per-stage cumulative timing (seconds) during decode */
     double t_matvec_layers, t_matvec_lm, t_rope, t_attn, t_swiglu, t_norm;
     int prof_on;
@@ -823,12 +988,22 @@ static void state_init(state_t *s, const model_t *m, int use_spe, const char *sp
     s->gate_up    = (float *)alloc_aligned128((size_t)(2 * H) * 4);
     s->hb         = (float *)alloc_aligned128((size_t)H * 4);
     s->logits     = (float *)alloc_aligned128((size_t)m->vocab_size * 4);
+    /* v7 Batched buffers (only ~72 KiB total) */
+    s->x_b        = (float *)alloc_aligned128((size_t)CELL_MAX_BATCH * D * 4);
+    s->xb_b       = (float *)alloc_aligned128((size_t)CELL_MAX_BATCH * D * 4);
+    s->xb2_b      = (float *)alloc_aligned128((size_t)CELL_MAX_BATCH * D * 4);
+    s->qkv_b      = (float *)alloc_aligned128((size_t)CELL_MAX_BATCH * (D + 2 * KV) * 4);
+    s->q_b        = (float *)alloc_aligned128((size_t)CELL_MAX_BATCH * D * 4);
+    s->att_b      = (float *)alloc_aligned128((size_t)CELL_MAX_BATCH * D * 4);
+    s->hb_b       = (float *)alloc_aligned128((size_t)CELL_MAX_BATCH * H * 4);
     s->k_cache    = (uint8_t *)alloc_aligned128((size_t)m->n_layers * m->n_kv_heads * MAX_SEQ * KV_STEP_B);
     s->v_cache    = (uint8_t *)alloc_aligned128((size_t)m->n_layers * m->n_kv_heads * MAX_SEQ * KV_STEP_B);
     s->att_scores = (float *)alloc_aligned128((size_t)MAX_SEQ * 4);
     s->seen_bits  = (uint8_t *)alloc_aligned128((size_t)(m->vocab_size / 8 + 64));
-    s->use_spe    = use_spe;
-    s->use_rep    = 1;
+    s->use_spe           = use_spe;
+    s->use_rep           = 1;
+    s->use_spec          = 0;
+    s->use_batch_prefill = 1;
 #ifdef USE_CELL_SPE
     if (use_spe) spe_pool_init(&s->spe, spu_elf);
 #else
@@ -846,6 +1021,20 @@ static void dispatch_matvec(state_t *s, const uint8_t *w, const float *x, float 
 #endif
     precompute_xsum8(x, s->xsum8, K);
     ppe_matvec_q4(w, x, s->xsum8, y, M, K);
+}
+
+static void dispatch_matvec_batch(state_t *s, const uint8_t *w, const float *x_b, float *y_b,
+                                  int M, int K, int B) {
+#ifdef USE_CELL_SPE
+    if (s->use_spe) {
+        spe_pool_matvec_batch(&s->spe, w, x_b, y_b, M, K, B);
+        return;
+    }
+#endif
+    for (int b = 0; b < B; b++) {
+        precompute_xsum8(x_b + (size_t)b * K, s->xsum8, K);
+        ppe_matvec_q4(w, x_b + (size_t)b * K, s->xsum8, y_b + (size_t)b * M, M, K);
+    }
 }
 
 static uint32_t forward_token(const model_t *m, state_t *s, uint32_t token_id, int pos, int compute_logits) {
@@ -1003,6 +1192,630 @@ static uint32_t forward_token(const model_t *m, state_t *s, uint32_t token_id, i
     return 0;
 }
 
+static volatile sig_atomic_t g_stop = 0;
+
+/*
+ * v7 Batched Causal Forward Pass (B in [1..4] consecutive tokens at pos0..pos0+B-1):
+ *   - Reuses every 128B-aligned XDR weight tile across all B tokens simultaneously on 6x SPEs!
+ *   - Used for BOTH 4-token Batched Prefill AND Lossless Speculative Verification!
+ */
+static void forward_batch_causal(const model_t *m, state_t *s, const uint32_t *toks, int B,
+                                 int pos0, int compute_logits, uint32_t *out_toks,
+                                 const uint32_t *draft_toks) {
+    int D = m->dim, H = m->hidden_dim, NH = m->n_heads, NKV = m->n_kv_heads, HD = m->head_dim;
+    int KV = NKV * HD;
+    int QKV = D + 2 * KV;
+    int kv_mul = NH / NKV;
+    float inv_sqrt_hd = 1.0f / sqrtf((float)HD);
+    int pr = s->prof_on;
+    double ts;
+
+    uint32_t pos_b[CELL_MAX_BATCH];
+    for (int b = 0; b < B; b++) {
+        dequant_embed_row(m, toks[b], s->x_b + (size_t)b * D);
+        pos_b[b] = (uint32_t)(pos0 + b);
+    }
+    (void)pos_b;
+
+    for (int l = 0; l < m->n_layers; l++) {
+        const uint8_t *lbase = m->base + m->off_layers + (size_t)l * m->layer_stride;
+
+        ts = pr ? now_sec() : 0.0;
+        for (int b = 0; b < B; b++) {
+            float *xb = s->xb_b + (size_t)b * D;
+            float *x  = s->x_b  + (size_t)b * D;
+            if (l == 0) rmsnorm(xb, x, m->attn_norm, D, m->rms_eps);
+            else add_rmsnorm(xb, x, s->xb2_b + (size_t)b * D, m->attn_norm + l * D, D, m->rms_eps);
+        }
+        if (pr) s->t_norm += now_sec() - ts;
+
+        ts = pr ? now_sec() : 0.0;
+        dispatch_matvec_batch(s, lbase + m->l_off_qkv, s->xb_b, s->qkv_b, QKV, D, B);
+        if (pr) s->t_matvec_layers += now_sec() - ts;
+
+        uint8_t *k_layer = s->k_cache + (size_t)l * NKV * MAX_SEQ * KV_STEP_B;
+        uint8_t *v_layer = s->v_cache + (size_t)l * NKV * MAX_SEQ * KV_STEP_B;
+
+        ts = pr ? now_sec() : 0.0;
+        for (int b = 0; b < B; b++) {
+            float *q = s->qkv_b + (size_t)b * QKV;
+            float *k = q + D;
+            float *v = k + KV;
+            int p = pos0 + b;
+            apply_rope(q, NH, HD, p);
+            apply_rope(k, NKV, HD, p);
+            for (int kvh = 0; kvh < NKV; kvh++) {
+                quantize_kv_step(k + kvh * HD, k_layer + ((size_t)kvh * MAX_SEQ + p) * KV_STEP_B, HD);
+                quantize_kv_step(v + kvh * HD, v_layer + ((size_t)kvh * MAX_SEQ + p) * KV_STEP_B, HD);
+            }
+        }
+        if (pr) s->t_rope += now_sec() - ts;
+
+        ts = pr ? now_sec() : 0.0;
+#ifdef USE_CELL_SPE
+        if (s->use_spe) {
+            spe_pool_attn_batch(&s->spe, s->qkv_b, k_layer, v_layer, s->att_b,
+                                NH, NKV, QKV, pos_b, MAX_SEQ, B, 0u);
+        } else
+#endif
+        {
+            for (int b = 0; b < B; b++) {
+                int p = pos0 + b;
+                const float *qb = s->qkv_b + (size_t)b * QKV;
+                float *ab = s->att_b + (size_t)b * D;
+                for (int h = 0; h < NH; h++) {
+                    const float *qh = qb + h * HD;
+                    int kvh = h / kv_mul;
+                    const uint8_t *kh_base = k_layer + (size_t)kvh * MAX_SEQ * KV_STEP_B;
+                    const uint8_t *vh_base = v_layer + (size_t)kvh * MAX_SEQ * KV_STEP_B;
+                    float max_sc = -1e30f;
+                    for (int t = 0; t <= p; t++) {
+                        const uint8_t *kh = kh_base + (size_t)t * KV_STEP_B;
+                        float ks; memcpy(&ks, kh + 64, 4);
+                        float dot = 0.0f;
+                        for (int i = 0; i < HD; i++) dot += qh[i] * (float)((int)kh[i] - 128);
+                        float sc = dot * ks * inv_sqrt_hd;
+                        s->att_scores[t] = sc;
+                        if (sc > max_sc) max_sc = sc;
+                    }
+                    float sum_e = 0.0f;
+                    for (int t = 0; t <= p; t++) {
+                        float e = fast_expf(s->att_scores[t] - max_sc);
+                        s->att_scores[t] = e;
+                        sum_e += e;
+                    }
+                    float inv_e = 1.0f / sum_e;
+                    float *oh = ab + h * HD;
+                    memset(oh, 0, (size_t)HD * 4);
+                    for (int t = 0; t <= p; t++) {
+                        const uint8_t *vh = vh_base + (size_t)t * KV_STEP_B;
+                        float vs; memcpy(&vs, vh + 64, 4);
+                        float w = s->att_scores[t] * inv_e * vs;
+                        for (int i = 0; i < HD; i++) oh[i] += w * (float)((int)vh[i] - 128);
+                    }
+                }
+            }
+        }
+        if (pr) s->t_attn += now_sec() - ts;
+
+        ts = pr ? now_sec() : 0.0;
+        dispatch_matvec_batch(s, lbase + m->l_off_o, s->att_b, s->xb2_b, D, D, B);
+        if (pr) s->t_matvec_layers += now_sec() - ts;
+
+        ts = pr ? now_sec() : 0.0;
+        for (int b = 0; b < B; b++) {
+            add_rmsnorm(s->xb_b + (size_t)b * D, s->x_b + (size_t)b * D,
+                        s->xb2_b + (size_t)b * D, m->ffn_norm + l * D, D, m->rms_eps);
+        }
+        if (pr) s->t_norm += now_sec() - ts;
+
+        ts = pr ? now_sec() : 0.0;
+#ifdef USE_CELL_SPE
+        if (s->use_spe) {
+            spe_pool_gate_up_swiglu_batch(&s->spe, lbase + m->l_off_gate_up, s->xb_b, s->hb_b, H, D, B);
+            if (pr) s->t_matvec_layers += now_sec() - ts;
+        } else
+#endif
+        {
+            for (int b = 0; b < B; b++) {
+                dispatch_matvec(s, lbase + m->l_off_gate_up, s->xb_b + (size_t)b * D, s->gate_up, 2 * H, D);
+                const float *gate = s->gate_up;
+                const float *up   = s->gate_up + H;
+                float *hbb = s->hb_b + (size_t)b * H;
+                for (int i = 0; i < H; i++) {
+                    float g = gate[i];
+                    hbb[i] = (g / (1.0f + fast_expf(-g))) * up[i];
+                }
+            }
+            if (pr) s->t_matvec_layers += now_sec() - ts;
+        }
+
+        ts = pr ? now_sec() : 0.0;
+        dispatch_matvec_batch(s, lbase + m->l_off_down, s->hb_b, s->xb2_b, D, H, B);
+        if (pr) s->t_matvec_layers += now_sec() - ts;
+    }
+
+    if (compute_logits) {
+        ts = pr ? now_sec() : 0.0;
+        for (int b = 0; b < B; b++) {
+            add_rmsnorm(s->xb_b + (size_t)b * D, s->x_b + (size_t)b * D,
+                        s->xb2_b + (size_t)b * D, m->final_norm, D, m->rms_eps);
+        }
+        if (pr) s->t_norm += now_sec() - ts;
+
+        ts = pr ? now_sec() : 0.0;
+#ifdef USE_CELL_SPE
+        if (s->use_spe) {
+            spe_pool_lm_argmax_batch(&s->spe, m->base + m->off_embed, s->xb_b,
+                                     s->seen_bits, s->use_rep, draft_toks,
+                                     m->vocab_size, D, B, out_toks);
+        } else
+#endif
+        {
+            for (int b = 0; b < B; b++) {
+                dispatch_matvec(s, m->base + m->off_embed, s->xb_b + (size_t)b * D, s->logits, m->vocab_size, D);
+                int best = 0;
+                float best_v = -1e30f;
+                for (int i = 0; i < m->vocab_size; i++) {
+                    float v = s->logits[i];
+                    int pen = 0;
+                    if (s->use_rep) {
+                        if (s->seen_bits[i >> 3] & (1u << (i & 7))) pen = 1;
+                        else if (draft_toks) {
+                            for (int j = 0; j < b; j++) {
+                                if ((uint32_t)i == draft_toks[j]) { pen = 1; break; }
+                            }
+                        }
+                    }
+                    if (pen) v = (v > 0.0f) ? (v / 1.18f) : (v * 1.18f);
+                    if (v > best_v) { best_v = v; best = i; }
+                }
+                out_toks[b] = (uint32_t)best;
+            }
+        }
+        if (pr) s->t_matvec_lm += now_sec() - ts;
+    } else {
+        for (int b = 0; b < B; b++) {
+            vec_add_inplace(s->x_b + (size_t)b * D, s->xb2_b + (size_t)b * D, D);
+        }
+    }
+}
+
+/* Batched B=4 Prefill: skips lm_head on 0..n_ids-2, computes first token on n_ids-1 */
+static uint32_t prefill_tokens(const model_t *m, state_t *s, const uint32_t *ids, int n_ids) {
+    if (!s->use_batch_prefill || n_ids <= 2) {
+        uint32_t next = 0;
+        for (int i = 0; i < n_ids; i++) {
+            next = forward_token(m, s, ids[i], i, (i == n_ids - 1));
+        }
+        return next;
+    }
+    int i = 0;
+    while (i + 1 < n_ids) {
+        int rem = (n_ids - 1) - i;
+        int chunk = rem > (int)CELL_MAX_BATCH ? (int)CELL_MAX_BATCH : rem;
+        if (chunk == 1) {
+            forward_token(m, s, ids[i], i, 0);
+        } else {
+            forward_batch_causal(m, s, ids + i, chunk, i, 0, NULL, NULL);
+        }
+        i += chunk;
+    }
+    return forward_token(m, s, ids[n_ids - 1], n_ids - 1, 1);
+}
+
+/*
+ * Zero-RAM Prompt/Context N-Gram Suffix Drafter (PLD, ~5 microseconds on PPE):
+ *   - Searches backwards in token history for longest suffix match (n = 4, 3, 2).
+ *   - Drafts up to max_k (<= 3) continuation tokens; returns 0 if no match (zero B=1 overhead!).
+ */
+static int draft_ngram(const uint32_t *hist, int hist_len, uint32_t *draft_out, int max_k,
+                       uint32_t eos_id, uint32_t im_end) {
+    if (max_k <= 0 || hist_len < 4) return 0;
+    if (max_k > (int)(CELL_MAX_BATCH - 1u)) max_k = (int)(CELL_MAX_BATCH - 1u);
+
+    for (int n = 4; n >= 2; n--) {
+        if (hist_len <= n + 1) continue;
+        const uint32_t *tail = hist + hist_len - n;
+        for (int j = hist_len - n - 1; j >= 0; j--) {
+            if (hist[j + n - 1] != tail[n - 1]) continue;
+            int match = 1;
+            for (int c = 0; c < n - 1; c++) {
+                if (hist[j + c] != tail[c]) { match = 0; break; }
+            }
+            if (match) {
+                int k = 0;
+                for (; k < max_k && j + n + k < hist_len; k++) {
+                    uint32_t cand = hist[j + n + k];
+                    if (cand == eos_id || cand == im_end) break;
+                    draft_out[k] = cand;
+                }
+                if (k > 0) return k;
+            }
+        }
+    }
+    return 0;
+}
+
+/*
+ * Lossless Speculative Decode Loop (100% bit-identical greedy output to forward_token):
+ *   - When --spec is enabled and an N-gram suffix matches, verifies [cur_tok, draft[0..k-1]]
+ *     in ONE batched 6x SPE pass (up to 4 tokens accepted per pass!).
+ *   - Otherwise runs standard B=1 forward_token with zero slowdown.
+ */
+static int decode_tokens(const model_t *m, const tok_t *tok, state_t *st,
+                         const uint32_t *prompt_ids, int n_ids, uint32_t first_tok,
+                         int max_tokens, int print_stdout) {
+    uint32_t hist[MAX_SEQ];
+    int hist_len = n_ids;
+    if (hist_len > MAX_SEQ) hist_len = MAX_SEQ;
+    memcpy(hist, prompt_ids, (size_t)hist_len * sizeof(uint32_t));
+
+    st->spec_steps = 0;
+    st->spec_drafted = 0;
+    st->spec_accepted = 0;
+    st->spec_b1_steps = 0;
+
+    int pos = n_ids;
+    int gen = 0;
+    uint32_t cur_tok = first_tok;
+
+    while (gen < max_tokens && pos < MAX_SEQ && !g_stop) {
+        if (cur_tok == tok->im_end || cur_tok == tok->eos_id) break;
+        st->seen_bits[cur_tok >> 3] |= (uint8_t)(1u << (cur_tok & 7u));
+        if (hist_len < MAX_SEQ) hist[hist_len++] = cur_tok;
+        if (print_stdout) {
+            fwrite(tok->pieces[cur_tok], 1, tok->lens[cur_tok], stdout);
+            fflush(stdout);
+        }
+        gen++;
+        if (gen >= max_tokens || pos + 1 >= MAX_SEQ) break;
+
+        if (st->use_spec) {
+            int rem_gen = max_tokens - gen;
+            int rem_seq = (MAX_SEQ - 1) - pos;
+            int max_k = rem_gen < rem_seq ? rem_gen : rem_seq;
+            if (max_k > (int)(CELL_MAX_BATCH - 1u)) max_k = (int)(CELL_MAX_BATCH - 1u);
+
+            uint32_t draft[CELL_MAX_BATCH];
+            int k = draft_ngram(hist, hist_len, draft, max_k, tok->eos_id, tok->im_end);
+            if (k > 0) {
+                uint32_t vin[CELL_MAX_BATCH];
+                uint32_t vout[CELL_MAX_BATCH];
+                vin[0] = cur_tok;
+                for (int j = 0; j < k; j++) vin[j + 1] = draft[j];
+
+                forward_batch_causal(m, st, vin, k + 1, pos, 1, vout, draft);
+                pos++;
+                st->spec_steps++;
+                st->spec_drafted += k;
+
+                int accepted = 0;
+                uint32_t next_tok = vout[0];
+                for (int j = 0; j < k; j++) {
+                    if (vout[j] == draft[j]) {
+                        uint32_t acc = draft[j];
+                        if (acc == tok->im_end || acc == tok->eos_id) {
+                            next_tok = acc;
+                            break;
+                        }
+                        st->seen_bits[acc >> 3] |= (uint8_t)(1u << (acc & 7u));
+                        if (hist_len < MAX_SEQ) hist[hist_len++] = acc;
+                        if (print_stdout) {
+                            fwrite(tok->pieces[acc], 1, tok->lens[acc], stdout);
+                            fflush(stdout);
+                        }
+                        gen++;
+                        accepted++;
+                        pos++;
+                        next_tok = vout[j + 1];
+                        if (gen >= max_tokens || pos >= MAX_SEQ) break;
+                    } else {
+                        next_tok = vout[j];
+                        break;
+                    }
+                }
+                st->spec_accepted += accepted;
+                cur_tok = next_tok;
+                continue;
+            }
+        }
+
+        cur_tok = forward_token(m, st, cur_tok, pos, 1);
+        pos++;
+        st->spec_b1_steps++;
+    }
+    return gen;
+}
+
+/* ==================== v7 Multi-Stream Concurrent Serving (B=4 Independent Prompts!) ==================== */
+#define MAX_SEQ_MULTI 256
+
+static void forward_batch_multistream(const model_t *m, state_t *s, const uint32_t *toks,
+                                      const uint32_t *pos_b, int B,
+                                      uint8_t *k_multi, uint8_t *v_multi,
+                                      int compute_logits, uint32_t *out_toks) {
+    int D = m->dim, H = m->hidden_dim, NH = m->n_heads, NKV = m->n_kv_heads, HD = m->head_dim;
+    int KV = NKV * HD;
+    int QKV = D + 2 * KV;
+    int kv_mul = NH / NKV;
+    float inv_sqrt_hd = 1.0f / sqrtf((float)HD);
+    size_t strm_slots = (size_t)NKV * MAX_SEQ_MULTI;
+    size_t layer_kv_bytes = (size_t)B * strm_slots * KV_STEP_B;
+    int pr = s->prof_on;
+    double ts;
+
+    for (int b = 0; b < B; b++) dequant_embed_row(m, toks[b], s->x_b + (size_t)b * D);
+
+    for (int l = 0; l < m->n_layers; l++) {
+        const uint8_t *lbase = m->base + m->off_layers + (size_t)l * m->layer_stride;
+        ts = pr ? now_sec() : 0.0;
+        for (int b = 0; b < B; b++) {
+            float *xb = s->xb_b + (size_t)b * D;
+            float *x  = s->x_b  + (size_t)b * D;
+            if (l == 0) rmsnorm(xb, x, m->attn_norm, D, m->rms_eps);
+            else add_rmsnorm(xb, x, s->xb2_b + (size_t)b * D, m->attn_norm + l * D, D, m->rms_eps);
+        }
+        if (pr) s->t_norm += now_sec() - ts;
+
+        ts = pr ? now_sec() : 0.0;
+        dispatch_matvec_batch(s, lbase + m->l_off_qkv, s->xb_b, s->qkv_b, QKV, D, B);
+        if (pr) s->t_matvec_layers += now_sec() - ts;
+
+        uint8_t *k_layer = k_multi + (size_t)l * layer_kv_bytes;
+        uint8_t *v_layer = v_multi + (size_t)l * layer_kv_bytes;
+
+        ts = pr ? now_sec() : 0.0;
+        for (int b = 0; b < B; b++) {
+            float *q = s->qkv_b + (size_t)b * QKV;
+            float *k = q + D;
+            float *v = k + KV;
+            int p = (int)pos_b[b];
+            apply_rope(q, NH, HD, p);
+            apply_rope(k, NKV, HD, p);
+            uint8_t *kb = k_layer + (size_t)b * strm_slots * KV_STEP_B;
+            uint8_t *vb = v_layer + (size_t)b * strm_slots * KV_STEP_B;
+            for (int kvh = 0; kvh < NKV; kvh++) {
+                quantize_kv_step(k + kvh * HD, kb + ((size_t)kvh * MAX_SEQ_MULTI + p) * KV_STEP_B, HD);
+                quantize_kv_step(v + kvh * HD, vb + ((size_t)kvh * MAX_SEQ_MULTI + p) * KV_STEP_B, HD);
+            }
+        }
+        if (pr) s->t_rope += now_sec() - ts;
+
+        ts = pr ? now_sec() : 0.0;
+#ifdef USE_CELL_SPE
+        if (s->use_spe) {
+            spe_pool_attn_batch(&s->spe, s->qkv_b, k_layer, v_layer, s->att_b,
+                                NH, NKV, QKV, pos_b, MAX_SEQ_MULTI, B, (uint32_t)strm_slots);
+        } else
+#endif
+        {
+            for (int b = 0; b < B; b++) {
+                int p = (int)pos_b[b];
+                const float *qb = s->qkv_b + (size_t)b * QKV;
+                float *ab = s->att_b + (size_t)b * D;
+                const uint8_t *kb = k_layer + (size_t)b * strm_slots * KV_STEP_B;
+                const uint8_t *vb = v_layer + (size_t)b * strm_slots * KV_STEP_B;
+                for (int h = 0; h < NH; h++) {
+                    const float *qh = qb + h * HD;
+                    int kvh = h / kv_mul;
+                    const uint8_t *kh_base = kb + (size_t)kvh * MAX_SEQ_MULTI * KV_STEP_B;
+                    const uint8_t *vh_base = vb + (size_t)kvh * MAX_SEQ_MULTI * KV_STEP_B;
+                    float max_sc = -1e30f;
+                    for (int t = 0; t <= p; t++) {
+                        const uint8_t *kh = kh_base + (size_t)t * KV_STEP_B;
+                        float ks; memcpy(&ks, kh + 64, 4);
+                        float dot = 0.0f;
+                        for (int i = 0; i < HD; i++) dot += qh[i] * (float)((int)kh[i] - 128);
+                        float sc = dot * ks * inv_sqrt_hd;
+                        s->att_scores[t] = sc;
+                        if (sc > max_sc) max_sc = sc;
+                    }
+                    float sum_e = 0.0f;
+                    for (int t = 0; t <= p; t++) {
+                        float e = fast_expf(s->att_scores[t] - max_sc);
+                        s->att_scores[t] = e;
+                        sum_e += e;
+                    }
+                    float inv_e = 1.0f / sum_e;
+                    float *oh = ab + h * HD;
+                    memset(oh, 0, (size_t)HD * 4);
+                    for (int t = 0; t <= p; t++) {
+                        const uint8_t *vh = vh_base + (size_t)t * KV_STEP_B;
+                        float vs; memcpy(&vs, vh + 64, 4);
+                        float w = s->att_scores[t] * inv_e * vs;
+                        for (int i = 0; i < HD; i++) oh[i] += w * (float)((int)vh[i] - 128);
+                    }
+                }
+            }
+        }
+        if (pr) s->t_attn += now_sec() - ts;
+
+        ts = pr ? now_sec() : 0.0;
+        dispatch_matvec_batch(s, lbase + m->l_off_o, s->att_b, s->xb2_b, D, D, B);
+        if (pr) s->t_matvec_layers += now_sec() - ts;
+
+        ts = pr ? now_sec() : 0.0;
+        for (int b = 0; b < B; b++) {
+            add_rmsnorm(s->xb_b + (size_t)b * D, s->x_b + (size_t)b * D,
+                        s->xb2_b + (size_t)b * D, m->ffn_norm + l * D, D, m->rms_eps);
+        }
+        if (pr) s->t_norm += now_sec() - ts;
+
+        ts = pr ? now_sec() : 0.0;
+#ifdef USE_CELL_SPE
+        if (s->use_spe) {
+            spe_pool_gate_up_swiglu_batch(&s->spe, lbase + m->l_off_gate_up, s->xb_b, s->hb_b, H, D, B);
+        } else
+#endif
+        {
+            for (int b = 0; b < B; b++) {
+                dispatch_matvec(s, lbase + m->l_off_gate_up, s->xb_b + (size_t)b * D, s->gate_up, 2 * H, D);
+                const float *gate = s->gate_up;
+                const float *up   = s->gate_up + H;
+                float *hbb = s->hb_b + (size_t)b * H;
+                for (int i = 0; i < H; i++) {
+                    float g = gate[i];
+                    hbb[i] = (g / (1.0f + fast_expf(-g))) * up[i];
+                }
+            }
+        }
+        dispatch_matvec_batch(s, lbase + m->l_off_down, s->hb_b, s->xb2_b, D, H, B);
+        if (pr) s->t_matvec_layers += now_sec() - ts;
+    }
+
+    if (compute_logits) {
+        ts = pr ? now_sec() : 0.0;
+        for (int b = 0; b < B; b++) {
+            add_rmsnorm(s->xb_b + (size_t)b * D, s->x_b + (size_t)b * D,
+                        s->xb2_b + (size_t)b * D, m->final_norm, D, m->rms_eps);
+        }
+        if (pr) s->t_norm += now_sec() - ts;
+
+        ts = pr ? now_sec() : 0.0;
+#ifdef USE_CELL_SPE
+        if (s->use_spe) {
+            spe_pool_lm_argmax_batch(&s->spe, m->base + m->off_embed, s->xb_b,
+                                     NULL, 0, NULL, m->vocab_size, D, B, out_toks);
+        } else
+#endif
+        {
+            for (int b = 0; b < B; b++) {
+                dispatch_matvec(s, m->base + m->off_embed, s->xb_b + (size_t)b * D, s->logits, m->vocab_size, D);
+                int best = 0; float best_v = -1e30f;
+                for (int i = 0; i < m->vocab_size; i++) {
+                    if (s->logits[i] > best_v) { best_v = s->logits[i]; best = i; }
+                }
+                out_toks[b] = (uint32_t)best;
+            }
+        }
+        if (pr) s->t_matvec_lm += now_sec() - ts;
+    } else {
+        for (int b = 0; b < B; b++) vec_add_inplace(s->x_b + (size_t)b * D, s->xb2_b + (size_t)b * D, D);
+    }
+}
+
+static int build_chat_ids(const tok_t *tok, const char *prompt, uint32_t *ids);
+
+static void run_batch_bench(const model_t *m, const tok_t *tok, state_t *st, int max_tokens, int runs) {
+    const char *prompts[CELL_MAX_BATCH] = {
+        "Explain in two short sentences how a GPU works.",
+        "Write a short paragraph explaining what Linux is.",
+        "Explain what a PlayStation 3 Cell processor is in two sentences.",
+        "What is the difference between RAM and a CPU cache?"
+    };
+    const int B = (int)CELL_MAX_BATCH;
+    size_t kv_bytes = (size_t)m->n_layers * B * m->n_kv_heads * MAX_SEQ_MULTI * KV_STEP_B;
+    uint8_t *k_multi = (uint8_t *)alloc_aligned128(kv_bytes);
+    uint8_t *v_multi = (uint8_t *)alloc_aligned128(kv_bytes);
+
+    uint32_t ids[CELL_MAX_BATCH][MAX_SEQ_MULTI];
+    int n_ids[CELL_MAX_BATCH];
+    for (int b = 0; b < B; b++) {
+        n_ids[b] = build_chat_ids(tok, prompts[b], ids[b]);
+    }
+
+    double best_tps = 0.0, sum_tps = 0.0;
+    uint32_t gen_ids[CELL_MAX_BATCH][MAX_SEQ_MULTI];
+    int gen_len[CELL_MAX_BATCH];
+
+    for (int r = 0; r <= runs; r++) {
+        uint32_t pos_b[CELL_MAX_BATCH] = {0, 0, 0, 0};
+        uint32_t cur[CELL_MAX_BATCH]   = {0, 0, 0, 0};
+        uint32_t nxt[CELL_MAX_BATCH]   = {0, 0, 0, 0};
+        int done[CELL_MAX_BATCH]       = {0, 0, 0, 0};
+        for (int b = 0; b < B; b++) gen_len[b] = 0;
+
+        /* Clean batched prefill for each stream -> copy into independent multi-stream KV cache */
+        int total_pf = 0;
+        double pf0 = now_sec();
+        size_t strm_slots = (size_t)m->n_kv_heads * MAX_SEQ_MULTI;
+        size_t layer_kv_bytes = (size_t)B * strm_slots * KV_STEP_B;
+        memset(st->seen_bits, 0, (size_t)(m->vocab_size / 8 + 16));
+        for (int b = 0; b < B; b++) {
+            cur[b] = prefill_tokens(m, st, ids[b], n_ids[b]);
+            pos_b[b] = (uint32_t)n_ids[b];
+            total_pf += n_ids[b];
+            for (int l = 0; l < m->n_layers; l++) {
+                const uint8_t *ks = st->k_cache + (size_t)l * m->n_kv_heads * MAX_SEQ * KV_STEP_B;
+                const uint8_t *vs = st->v_cache + (size_t)l * m->n_kv_heads * MAX_SEQ * KV_STEP_B;
+                uint8_t *kd = k_multi + (size_t)l * layer_kv_bytes + (size_t)b * strm_slots * KV_STEP_B;
+                uint8_t *vd = v_multi + (size_t)l * layer_kv_bytes + (size_t)b * strm_slots * KV_STEP_B;
+                for (int kvh = 0; kvh < m->n_kv_heads; kvh++) {
+                    memcpy(kd + (size_t)kvh * MAX_SEQ_MULTI * KV_STEP_B,
+                           ks + (size_t)kvh * MAX_SEQ * KV_STEP_B,
+                           (size_t)n_ids[b] * KV_STEP_B);
+                    memcpy(vd + (size_t)kvh * MAX_SEQ_MULTI * KV_STEP_B,
+                           vs + (size_t)kvh * MAX_SEQ * KV_STEP_B,
+                           (size_t)n_ids[b] * KV_STEP_B);
+                }
+            }
+        }
+        double pf_dt = now_sec() - pf0;
+
+        /* Decode all B=4 streams simultaneously in lockstep! */
+        int save_prof = st->prof_on;
+        st->prof_on = (save_prof && r == runs) ? 1 : 0;
+        if (st->prof_on) {
+            st->t_matvec_layers = st->t_matvec_lm = st->t_attn = st->t_rope = st->t_norm = 0.0;
+        }
+        double g0 = now_sec();
+        int total_gen = 0;
+        for (int step = 0; step < max_tokens; step++) {
+            int active = 0;
+            for (int b = 0; b < B; b++) {
+                if (!done[b]) {
+                    if (cur[b] == tok->im_end || cur[b] == tok->eos_id || pos_b[b] >= MAX_SEQ_MULTI - 1) {
+                        done[b] = 1;
+                    } else {
+                        gen_ids[b][gen_len[b]++] = cur[b];
+                        total_gen++;
+                        active++;
+                    }
+                }
+            }
+            if (active == 0 || step + 1 >= max_tokens) break;
+            forward_batch_multistream(m, st, cur, pos_b, B, k_multi, v_multi, 1, nxt);
+            for (int b = 0; b < B; b++) {
+                if (!done[b]) {
+                    cur[b] = nxt[b];
+                    pos_b[b]++;
+                }
+            }
+        }
+        st->prof_on = save_prof;
+        double g_dt = now_sec() - g0;
+        double tps = g_dt > 0.0 ? (double)total_gen / g_dt : 0.0;
+        if (r == 0) {
+            fprintf(stderr, "[batch4 warmup] prefill %.1f tok/s · aggregate decode %.2f tok/s (%d tok across 4 streams in %.3fs)\n",
+                    (double)total_pf / pf_dt, tps, total_gen, g_dt);
+        } else {
+            fprintf(stderr, "[batch4 run %d/%d] prefill %.1f tok/s · aggregate \033[1;32m%.2f tok/s\033[0m (%.2f tok/s/stream · %.2f ms/step · %d tok)\n",
+                    r, runs, (double)total_pf / pf_dt, tps, tps / B, 1000.0 * g_dt / (total_gen / (double)B), total_gen);
+            sum_tps += tps;
+            if (tps > best_tps) best_tps = tps;
+        }
+    }
+
+    fprintf(stderr, "\033[1;36m[CELL-LLM v7 BATCH-4 SUMMARY]\033[0m  mean: \033[1;32m%.2f tok/s\033[0m  ·  peak: \033[1;33m%.2f tok/s\033[0m (%.2f ms/tok effective)\n",
+            sum_tps / runs, best_tps, 1000.0 / best_tps);
+#ifdef USE_CELL_SPE
+    if (st->use_spe) {
+        fprintf(stderr, "\033[0;90mSPE ticks (last B=4 lm_head): ");
+        for (int i = 0; i < CELL_LLM_NUM_SPES; i++) {
+            fprintf(stderr, "SPE%d=%u%s", i, st->spe.stats[i].last_ticks, i == 5 ? "\033[0m\n" : "  ");
+        }
+    }
+#endif
+    for (int b = 0; b < B; b++) {
+        printf("\n[Stream %d] %s\n-> ", b + 1, prompts[b]);
+        for (int i = 0; i < gen_len[b]; i++) fwrite(tok->pieces[gen_ids[b][i]], 1, tok->lens[gen_ids[b][i]], stdout);
+        printf("\n");
+    }
+    free(k_multi);
+    free(v_multi);
+}
+
 static void print_hud_line(const state_t *s, int gen_toks, double gen_sec, double model_mb) {
     double tps = (gen_sec > 0.0) ? ((double)gen_toks / gen_sec) : 0.0;
     double ms  = (tps > 0.0) ? (1000.0 / tps) : 0.0;
@@ -1020,7 +1833,6 @@ static void print_hud_line(const state_t *s, int gen_toks, double gen_sec, doubl
 #endif
 }
 
-static volatile sig_atomic_t g_stop = 0;
 static void on_sigint(int sig) { (void)sig; g_stop = 1; }
 
 static double g_llama_tps = 0.0;
@@ -1031,7 +1843,7 @@ static void draw_nvtop_header(const state_t *s, int gen, double sec, double mode
     double ms  = (tps > 0.0) ? (1000.0 / tps) : 0.0;
     double gbs = tps * model_mb / 1024.0;
     fprintf(stderr, "\033[s\033[H");
-    fprintf(stderr, "\033[1;36m┌─ CELL-LLM v5.1 ──────────────────────────────────────────────────────────────┐\033[0m\033[K\n");
+    fprintf(stderr, "\033[1;36m┌─ CELL-LLM v7 ────────────────────────────────────────────────────────────────┐\033[0m\033[K\n");
     fprintf(stderr, "\033[1;36m│\033[0m \033[1;37mSONY PLAYSTATION 3 (2006)\033[0m · \033[0;36mCell BE 3.2GHz (6x SPE)\033[0m · \033[1;32mZERO llama.cpp / CUDA\033[0m  \033[1;36m│\033[0m\033[K\n");
     fprintf(stderr, "\033[1;36m│\033[0m Model: \033[1;37mSmolLM2-135M CELL-Q4_32\033[0m (%.2f/215 MiB XDR mlock) · MMIO: \033[1;32mZERO-SYSCALL\033[0m \033[1;36m│\033[0m\033[K\n", model_mb);
     fprintf(stderr, "\033[1;36m├──────────────────────────────────────────────────────────────────────────────┤\033[0m\033[K\n");
@@ -1087,11 +1899,8 @@ static void run_tui_chat(const model_t *m, const tok_t *tok, state_t *st, int ma
         uint32_t ids[MAX_SEQ];
         int n_ids = build_chat_ids(tok, line, ids);
 
-        draw_nvtop_header(st, 0, 0.0, model_mb, "PREFILLING ON 6x CELL SPE...");
-        uint32_t next = 0;
-        for (int i = 0; i < n_ids; i++) {
-            next = forward_token(m, st, ids[i], i, (i == n_ids - 1));
-        }
+        draw_nvtop_header(st, 0, 0.0, model_mb, "PREFILLING ON 6x CELL SPE (B=4 BATCHED)...");
+        uint32_t next = prefill_tokens(m, st, ids, n_ids);
 
         fprintf(stdout, "\033[1;36m[PS3-6xSPE]>\033[0m ");
         fflush(stdout);
@@ -1274,10 +2083,7 @@ static void serve_http(const model_t *m, const tok_t *tok, state_t *st, int port
             uint32_t ids[MAX_SEQ];
             int n_ids = build_chat_ids(tok, prompt, ids);
 
-            uint32_t next = 0;
-            for (int i = 0; i < n_ids; i++) {
-                next = forward_token(m, st, ids[i], i, (i == n_ids - 1));
-            }
+            uint32_t next = prefill_tokens(m, st, ids, n_ids);
 
             int pos = n_ids, gen = 0;
             double t0 = now_sec();
@@ -1334,11 +2140,14 @@ int main(int argc, char **argv) {
     int max_tokens = 96;
     int use_spe = 1;
     int use_rep = 1;
+    int use_spec = 0;
+    int use_batch_prefill = 1;
     int serve_port = 0;
     int show_hud = 0;
     int chat_tui = 0;
     int show_prof = 0;
     int bench_runs = 0;
+    int batch_bench_runs = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
@@ -1348,16 +2157,19 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) max_tokens = atoi(argv[++i]);
         else if (strcmp(argv[i], "--serve") == 0 && i + 1 < argc) serve_port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) bench_runs = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--batch-bench") == 0 && i + 1 < argc) batch_bench_runs = atoi(argv[++i]);
         else if (strcmp(argv[i], "--llama-tps") == 0 && i + 1 < argc) g_llama_tps = atof(argv[++i]);
         else if (strcmp(argv[i], "--chat") == 0) chat_tui = 1;
         else if (strcmp(argv[i], "--hud") == 0) show_hud = 1;
         else if (strcmp(argv[i], "--profile") == 0) show_prof = 1;
         else if (strcmp(argv[i], "--no-rep") == 0) use_rep = 0;
+        else if (strcmp(argv[i], "--spec") == 0) use_spec = 1;
+        else if (strcmp(argv[i], "--no-batch-prefill") == 0) use_batch_prefill = 0;
         else if (strcmp(argv[i], "--ppe-only") == 0) use_spe = 0;
         else if (strcmp(argv[i], "--spe") == 0) use_spe = 1;
     }
     if (!model_path || !tok_path) {
-        fprintf(stderr, "usage: %s --model <m.cbin> --tok <t.ctok> [--spu <spu.elf>] [--serve 8080] [--hud] [--ppe-only] [--prompt \"...\"] [--max-tokens 96]\n", argv[0]);
+        fprintf(stderr, "usage: %s --model <m.cbin> --tok <t.ctok> [--spu <spu.elf>] [--spec] [--batch-bench N] [--bench N] [--serve 8080] [--hud] [--ppe-only] [--prompt \"...\"] [--max-tokens 96]\n", argv[0]);
         return 1;
     }
 
@@ -1373,19 +2185,39 @@ int main(int argc, char **argv) {
     state_t st;
     state_init(&st, &m, use_spe, spu_elf);
     st.use_rep = use_rep;
+    st.use_spec = use_spec;
+    st.use_batch_prefill = use_batch_prefill;
     double t_load = now_sec() - t_load0;
 
-    fprintf(stderr, "\033[1;36m=== CELL-LLM v6 (SmolLM2-135M · Q4xQ11 SPU mpya · %.2f MiB · %s) ===\033[0m\n",
+    fprintf(stderr, "\033[1;36m=== CELL-LLM v7 (SmolLM2-135M · Batched B=4 Q4xQ11 SPU · %.2f MiB · %s) ===\033[0m\n",
             (double)m.total_size / (1024.0 * 1024.0),
             st.use_spe ? "6x CELL SPE ACCELERATED" : "PPE -O3 BASELINE");
 #ifdef USE_CELL_SPE
     if (st.use_spe) {
-        fprintf(stderr, "loaded in %.2fs · MMIO doorbell: %s · rep-penalty: %s\n",
+        fprintf(stderr, "loaded in %.2fs · MMIO doorbell: %s · rep-penalty: %s · prefill: %s · spec: %s\n",
                 t_load, st.spe.mmio_ok ? "ENABLED (zero-syscall)" : "fallback",
-                st.use_rep ? "1.18 (in-SPE bitmap)" : "off");
+                st.use_rep ? "1.18 (in-SPE)" : "off",
+                st.use_batch_prefill ? "B=4 batched" : "B=1",
+                st.use_spec ? "ON (N-gram B=4 lossless)" : "off");
     } else
 #endif
-    fprintf(stderr, "loaded in %.2fs\n", t_load);
+    fprintf(stderr, "loaded in %.2fs · prefill: %s · spec: %s\n",
+            t_load, st.use_batch_prefill ? "B=4" : "B=1", st.use_spec ? "ON" : "off");
+
+    if (batch_bench_runs > 0) {
+        st.prof_on = show_prof;
+        run_batch_bench(&m, &tok, &st, max_tokens, batch_bench_runs);
+        if (show_prof) {
+            double steps = (double)(max_tokens - 1);
+            fprintf(stderr, "\033[0;90m[batch4 decode-only ms/step (4 tok): spe_layers=%.2f  spe_lm=%.2f  attn=%.2f  rope+kv=%.2f  norm=%.2f]\033[0m\n",
+                    st.t_matvec_layers * 1e3 / steps, st.t_matvec_lm * 1e3 / steps,
+                    st.t_attn * 1e3 / steps, st.t_rope * 1e3 / steps, st.t_norm * 1e3 / steps);
+        }
+#ifdef USE_CELL_SPE
+        spe_pool_shutdown(&st.spe);
+#endif
+        return 0;
+    }
 
     if (chat_tui) {
         run_tui_chat(&m, &tok, &st, max_tokens);
@@ -1406,38 +2238,39 @@ int main(int argc, char **argv) {
     if (bench_runs > 0) {
         uint32_t ids[MAX_SEQ];
         int n_ids = build_chat_ids(&tok, prompt, ids);
-        double best_tps = 0.0, sum_tps = 0.0;
+        double best_tps = 0.0, sum_tps = 0.0, best_pf = 0.0, sum_pf = 0.0;
         for (int r = 0; r <= bench_runs; r++) {
             memset(st.seen_bits, 0, (size_t)(m.vocab_size / 8 + 16));
             double pf0 = now_sec();
-            uint32_t next = 0;
-            for (int i = 0; i < n_ids; i++) next = forward_token(&m, &st, ids[i], i, (i == n_ids - 1));
+            uint32_t next = prefill_tokens(&m, &st, ids, n_ids);
             double pf_dt = now_sec() - pf0;
-            int pos = n_ids, gen = 0;
+            double pf_tps = pf_dt > 0.0 ? (double)n_ids / pf_dt : 0.0;
             double g0 = now_sec();
-            while (gen < max_tokens && pos < MAX_SEQ) {
-                if (next == tok.im_end || next == tok.eos_id) break;
-                st.seen_bits[next >> 3] |= (uint8_t)(1u << (next & 7u));
-                gen++;
-                if (gen >= max_tokens || pos + 1 >= MAX_SEQ) break;
-                next = forward_token(&m, &st, next, pos, 1);
-                pos++;
-            }
+            int gen = decode_tokens(&m, &tok, &st, ids, n_ids, next, max_tokens, 0);
             double g_dt = now_sec() - g0;
             double tps = g_dt > 0.0 ? (double)gen / g_dt : 0.0;
             if (r == 0) {
                 fprintf(stderr, "[warmup] prefill %.1f tok/s · decode %.2f tok/s (%d tok in %.3fs)\n",
-                        (double)n_ids / pf_dt, tps, gen, g_dt);
+                        pf_tps, tps, gen, g_dt);
             } else {
-                fprintf(stderr, "[run %d/%d] prefill %.1f tok/s · decode \033[1;32m%.2f tok/s\033[0m (%.2f ms/tok · %.2f GB/s XDR · %d tok)\n",
-                        r, bench_runs, (double)n_ids / pf_dt, tps, 1000.0 / tps,
+                fprintf(stderr, "[run %d/%d] prefill %.1f tok/s · decode \033[1;32m%.2f tok/s\033[0m (%.2f ms/tok · %.2f GB/s XDR · %d tok)",
+                        r, bench_runs, pf_tps, tps, 1000.0 / tps,
                         tps * ((double)m.total_size / (1024.0 * 1024.0)) / 1024.0, gen);
+                if (st.use_spec && st.spec_drafted > 0) {
+                    fprintf(stderr, " [spec: %d/%d acc (%.0f%%), %d B=4 + %d B=1]",
+                            st.spec_accepted, st.spec_drafted,
+                            100.0 * (double)st.spec_accepted / (double)st.spec_drafted,
+                            st.spec_steps, st.spec_b1_steps);
+                }
+                fprintf(stderr, "\n");
                 sum_tps += tps;
+                sum_pf += pf_tps;
                 if (tps > best_tps) best_tps = tps;
+                if (pf_tps > best_pf) best_pf = pf_tps;
             }
         }
-        fprintf(stderr, "\033[1;36m[CELL-LLM v6 BENCH SUMMARY]\033[0m  mean: \033[1;32m%.2f tok/s\033[0m  ·  peak: \033[1;33m%.2f tok/s\033[0m (%.2f ms/tok)\n",
-                sum_tps / bench_runs, best_tps, 1000.0 / best_tps);
+        fprintf(stderr, "\033[1;36m[CELL-LLM v7 BENCH SUMMARY]\033[0m  prefill: \033[1;36m%.1f tok/s\033[0m (peak %.1f)  ·  decode mean: \033[1;32m%.2f tok/s\033[0m  ·  peak: \033[1;33m%.2f tok/s\033[0m (%.2f ms/tok)\n",
+                sum_pf / bench_runs, best_pf, sum_tps / bench_runs, best_tps, 1000.0 / best_tps);
 #ifdef USE_CELL_SPE
         spe_pool_shutdown(&st.spe);
 #endif
@@ -1451,33 +2284,24 @@ int main(int argc, char **argv) {
 
     /* Prefill */
     double t_pf0 = now_sec();
-    uint32_t next = 0;
-    for (int i = 0; i < n_ids; i++) {
-        next = forward_token(&m, &st, ids[i], i, (i == n_ids - 1));
-    }
+    uint32_t next = prefill_tokens(&m, &st, ids, n_ids);
     double t_pf = now_sec() - t_pf0;
-    fprintf(stderr, "\033[0;90m[prefill: %d tokens in %.2fs (%.1f tok/s)]\033[0m\n",
+    fprintf(stderr, "\033[0;90m[prefill: %d tokens in %.3fs (%.1f tok/s)]\033[0m\n",
             n_ids, t_pf, (double)n_ids / t_pf);
 
     /* Decode */
-    int pos = n_ids;
-    int gen = 0;
     st.prof_on = show_prof;
     double t_gen0 = now_sec();
-
-    while (gen < max_tokens && pos < MAX_SEQ) {
-        if (next == tok.im_end || next == tok.eos_id) break;
-        st.seen_bits[next >> 3] |= (uint8_t)(1u << (next & 7u));
-        fwrite(tok.pieces[next], 1, tok.lens[next], stdout);
-        fflush(stdout);
-        gen++;
-        if (gen >= max_tokens || pos + 1 >= MAX_SEQ) break;
-        next = forward_token(&m, &st, next, pos, 1);
-        pos++;
-    }
+    int gen = decode_tokens(&m, &tok, &st, ids, n_ids, next, max_tokens, 1);
     double t_gen = now_sec() - t_gen0;
     printf("\n");
     print_hud_line(&st, gen, t_gen, (double)m.total_size / (1024.0 * 1024.0));
+    if (st.use_spec && st.spec_drafted > 0) {
+        fprintf(stderr, "\033[0;90m[speculative: %d/%d draft tokens accepted (%.1f%%) · %d batched verify + %d B=1 steps]\033[0m\n",
+                st.spec_accepted, st.spec_drafted,
+                100.0 * (double)st.spec_accepted / (double)st.spec_drafted,
+                st.spec_steps, st.spec_b1_steps);
+    }
     if (show_prof && gen > 1) {
         double d = (double)(gen - 1);
         fprintf(stderr, "\033[0;90m[breakdown ms/tok: spe_layers=%.2f  spe_lm=%.2f  attn=%.2f  swiglu=%.2f  rope=%.2f  norm=%.2f]\033[0m\n",
